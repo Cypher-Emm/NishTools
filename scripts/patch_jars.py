@@ -80,33 +80,38 @@ def dex_class_descriptors(dex_bytes):
 def find_dex_map(jar_path, required_classes):
     """Locate which classesN.dex inside a JAR defines each required DEX descriptor."""
     mapping = {}
+    dex_descriptors = {}
     with zipfile.ZipFile(jar_path, "r") as z:
         dex_names = sorted(
             [n for n in z.namelist() if re.fullmatch(r"classes\d*\.dex", n)],
-            key=lambda s: (0 if s == "classes.dex" else int(s[7:-4])),
+            key=lambda name: (0 if name == "classes.dex" else int(name[7:-4])),
         )
         for dex_name in dex_names:
             descs = dex_class_descriptors(z.read(dex_name))
+            dex_descriptors[dex_name] = descs
             for cls in required_classes:
                 if cls in descs and cls not in mapping:
                     mapping[cls] = dex_name
         next_dex = f"classes{len(dex_names) + 1}.dex"
-    missing = [c for c in required_classes if c not in mapping]
+
+    missing = [cls for cls in required_classes if cls not in mapping]
     if missing:
         diagnostic_dir = os.environ.get("NISHTOOLS_DIAGNOSTICS_DIR")
         if diagnostic_dir:
             os.makedirs(diagnostic_dir, exist_ok=True)
             index_path = os.path.join(diagnostic_dir, os.path.basename(jar_path) + "_class_index.txt")
             with open(index_path, "w", encoding="utf-8") as out:
-                out.write(f"Missing required classes in {jar_path}:\\n")
+                out.write(f"Missing required classes in {jar_path}:\n")
                 for cls in missing:
-                    out.write(f"  {cls}\\n")
-                out.write("\\nBroadcast-related classes present in the DEX files:\\n")
+                    out.write(f"  {cls}\n")
+                out.write("\nBroadcast-related classes present in the DEX files:\n")
                 for dex_name in dex_names:
-                    descs = dex_class_descriptors(zipfile.ZipFile(jar_path, "r").read(dex_name))
-                    candidates = sorted(d for d in descs if "Broadcast" in d or "broadcast" in d)
-                    out.write(f"\\n[{dex_name}]\\n")
-                    out.write("\\n".join(candidates) + ("\\n" if candidates else "(none)\\n"))
+                    candidates = sorted(
+                        desc for desc in dex_descriptors[dex_name]
+                        if "Broadcast" in desc or "broadcast" in desc
+                    )
+                    out.write(f"\n[{dex_name}]\n")
+                    out.write("\n".join(candidates) + ("\n" if candidates else "(none)\n"))
             print(f"[diagnostic] wrote DEX class index: {index_path}")
     return mapping, next_dex, missing
 
@@ -1081,7 +1086,7 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
         replaced_map = {}
         with zipfile.ZipFile(jar_in, "r") as z:
             all_dex_names = sorted(
-                [n for n in z.namelist() if re.fullmatch(r"classes\\d*\\.dex", n)],
+                [n for n in z.namelist() if re.fullmatch(r"classes\d*\.dex", n)],
                 key=lambda name: (0 if name == "classes.dex" else int(name[7:-4])),
             )
             dexes_to_scan = sorted(set(dex_to_targets) | (set(all_dex_names) if missing_classes else set()))
