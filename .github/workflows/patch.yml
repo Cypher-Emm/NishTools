@@ -134,7 +134,10 @@ jobs:
 
       - name: Patch JARs and package release ZIP with compiled binaries
         id: build
+        env:
+          NISHTOOLS_DIAGNOSTICS_DIR: work_out/diagnostics
         run: |
+          python3 -m py_compile scripts/patch_jars.py
           set -euo pipefail
           SAFE_DEV="$(echo '${{ inputs.device_name || 'ROM' }}' | tr -cd 'A-Za-z0-9._-')"
           [[ -z "$SAFE_DEV" ]] && SAFE_DEV="ROM"
@@ -155,6 +158,15 @@ jobs:
           echo "zip_path=$OUT_ZIP" >> "$GITHUB_OUTPUT"
           echo "zip_name=NishTools-${SAFE_DEV}.zip" >> "$GITHUB_OUTPUT"
           echo "device=$SAFE_DEV" >> "$GITHUB_OUTPUT"
+
+      - name: Upload smali diagnostics (even when patching fails)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smali-diagnostics-${{ github.run_number }}
+          path: work_out/diagnostics/
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Upload patched ZIP as Workflow Artifact
         uses: actions/upload-artifact@v4
