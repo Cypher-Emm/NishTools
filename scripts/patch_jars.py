@@ -1023,7 +1023,7 @@ def _save_patch_diagnostic(smali_path, cls_desc, error):
 
     method_name = str(error).rsplit(".", 1)[-1].strip()
     method_match = re.search(
-        r"(?m)^\\.method[^\\n]*\\b" + re.escape(method_name) + r"\\(",
+        r"(?m)^\.method[^\n]*\b" + re.escape(method_name) + r"\(",
         source,
     )
     print(f"[diagnostic] {cls_desc}: {error}")
