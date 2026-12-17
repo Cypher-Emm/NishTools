@@ -93,8 +93,22 @@ def find_dex_map(jar_path, required_classes):
         next_dex = f"classes{len(dex_names) + 1}.dex"
     missing = [c for c in required_classes if c not in mapping]
     if missing:
-        raise RuntimeError(f"Could not locate classes in {jar_path}: {missing}")
-    return mapping, next_dex
+        diagnostic_dir = os.environ.get("NISHTOOLS_DIAGNOSTICS_DIR")
+        if diagnostic_dir:
+            os.makedirs(diagnostic_dir, exist_ok=True)
+            index_path = os.path.join(diagnostic_dir, os.path.basename(jar_path) + "_class_index.txt")
+            with open(index_path, "w", encoding="utf-8") as out:
+                out.write(f"Missing required classes in {jar_path}:\\n")
+                for cls in missing:
+                    out.write(f"  {cls}\\n")
+                out.write("\\nBroadcast-related classes present in the DEX files:\\n")
+                for dex_name in dex_names:
+                    descs = dex_class_descriptors(zipfile.ZipFile(jar_path, "r").read(dex_name))
+                    candidates = sorted(d for d in descs if "Broadcast" in d or "broadcast" in d)
+                    out.write(f"\\n[{dex_name}]\\n")
+                    out.write("\\n".join(candidates) + ("\\n" if candidates else "(none)\\n"))
+            print(f"[diagnostic] wrote DEX class index: {index_path}")
+    return mapping, next_dex, missing
 
 
 def patch_instrumentation(smali_path):
@@ -1056,22 +1070,28 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
     baksmali_cls = "com.android.tools.smali.baksmali.Main"
     smali_cls = "com.android.tools.smali.smali.Main"
 
-    cls_to_dex, next_dex = find_dex_map(jar_in, list(class_patchers.keys()))
+    cls_to_dex, next_dex, missing_classes = find_dex_map(jar_in, list(class_patchers.keys()))
     dex_to_targets = {}
     for cls, dex_name in cls_to_dex.items():
         dex_to_targets.setdefault(dex_name, []).append((cls, class_patchers[cls]))
     print(f"[scan] {os.path.basename(jar_in)} class mapping: {cls_to_dex} (extra -> {next_dex})")
 
-    patch_errors = []
+    patch_errors = [f"Could not locate required class {cls} in {jar_in}" for cls in missing_classes]
     with tempfile.TemporaryDirectory(prefix="pif_patch_", ignore_cleanup_errors=True) as work:
         replaced_map = {}
         with zipfile.ZipFile(jar_in, "r") as z:
-            for dex_name in dex_to_targets:
+            all_dex_names = sorted(
+                [n for n in z.namelist() if re.fullmatch(r"classes\\d*\\.dex", n)],
+                key=lambda name: (0 if name == "classes.dex" else int(name[7:-4])),
+            )
+            dexes_to_scan = sorted(set(dex_to_targets) | (set(all_dex_names) if missing_classes else set()))
+            for dex_name in dexes_to_scan:
                 z.extract(dex_name, work)
 
-        for dex_name, items in dex_to_targets.items():
+        for dex_name in dexes_to_scan:
             smali_dir = os.path.join(work, dex_name.replace(".", "_"))
             run_tool(smali_cp, baksmali_cls, ["d", "-l", "-a", api, "-o", smali_dir, os.path.join(work, dex_name)])
+            items = dex_to_targets.get(dex_name, [])
             for cls_desc, patch_fn in items:
                 rel_smali = cls_desc[1:-1].replace("/", os.sep) + ".smali"
                 smali_path = os.path.join(smali_dir, rel_smali)
@@ -1081,9 +1101,21 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
                     _save_patch_diagnostic(smali_path, cls_desc, exc)
                     patch_errors.append(f"{cls_desc}: {exc}")
                     print(f"[error] continuing diagnostics after patch failure in {cls_desc}")
-            out_dex = os.path.join(work, "patched_" + dex_name)
-            run_tool(smali_cp, smali_cls, ["a", "-a", api, "-o", out_dex, smali_dir])
-            replaced_map[dex_name] = out_dex
+            if missing_classes and "services" in os.path.basename(jar_in).lower():
+                diagnostic_dir = os.environ.get("NISHTOOLS_DIAGNOSTICS_DIR")
+                if diagnostic_dir:
+                    for root, _, files in os.walk(smali_dir):
+                        for filename in files:
+                            if "Broadcast" in filename:
+                                source = os.path.join(root, filename)
+                                relative = os.path.relpath(source, smali_dir)
+                                destination = os.path.join(diagnostic_dir, "services_candidates", dex_name, relative)
+                                os.makedirs(os.path.dirname(destination), exist_ok=True)
+                                shutil.copy2(source, destination)
+            if items:
+                out_dex = os.path.join(work, "patched_" + dex_name)
+                run_tool(smali_cp, smali_cls, ["a", "-a", api, "-o", out_dex, smali_dir])
+                replaced_map[dex_name] = out_dex
 
         if patch_errors:
             raise RuntimeError("Patch mismatches detected: " + "; ".join(patch_errors))
