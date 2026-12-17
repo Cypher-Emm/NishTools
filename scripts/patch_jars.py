@@ -373,11 +373,11 @@ def patch_keystore_security_level(smali_path):
         op_block = op_block.replace(op_anchor, op_anchor + "\n\n" + op_hook_body, 1)
     else:
         # Some Android 14 ROM builds omit noteDiskWrite() entirely. Insert
-        # before the original retry-loop entry, keeping all hardware logic intact.
-        loop_entry = re.search(r"(?m)^    :goto_1\s*$", op_block)
-        if not loop_entry:
+        # at the start of the existing try region, before the hardware call.
+        try_entry = re.search(r"(?m)^    :try_start_1\s*$", op_block)
+        if not try_entry:
             raise RuntimeError("Unexpected body in KeyStoreSecurityLevel.createOperation")
-        op_block = op_block[:loop_entry.start()] + op_hook_body + "\n\n" + op_block[loop_entry.start():]
+        op_block = op_block[:try_entry.end()] + "\n\n" + op_hook_body + op_block[try_entry.end():]
     text = text[:op_idx] + op_block + text[op_end:]
 
     with open(smali_path, "w", encoding="utf-8") as f:
