@@ -1016,6 +1016,36 @@ def rebuild_jar(input_jar, output_jar, replaced_dex_map, added_dex_map):
     print(f"[ok] wrote {output_jar} ({os.path.getsize(output_jar)} bytes)")
 
 
+def _save_patch_diagnostic(smali_path, cls_desc, error):
+    """Print the failing method and preserve the full class smali for CI inspection."""
+    with open(smali_path, "r", encoding="utf-8") as f:
+        source = f.read()
+
+    method_name = str(error).rsplit(".", 1)[-1].strip()
+    method_match = re.search(
+        r"(?m)^\\.method[^\\n]*\\b" + re.escape(method_name) + r"\\(",
+        source,
+    )
+    print(f"[diagnostic] {cls_desc}: {error}")
+    if method_match:
+        method_end = source.find(".end method", method_match.start())
+        if method_end >= 0:
+            method_text = source[method_match.start():method_end + len(".end method")]
+            print(f"[diagnostic] BEGIN {cls_desc}.{method_name} smali")
+            print(method_text)
+            print(f"[diagnostic] END {cls_desc}.{method_name} smali")
+    else:
+        print(f"[diagnostic] Could not isolate method {method_name!r}; full class will be attached.")
+
+    diagnostic_dir = os.environ.get("NISHTOOLS_DIAGNOSTICS_DIR")
+    if diagnostic_dir:
+        os.makedirs(diagnostic_dir, exist_ok=True)
+        safe_name = cls_desc[1:-1].replace("/", "_").replace("$", "_") + ".smali"
+        dst = os.path.join(diagnostic_dir, safe_name)
+        shutil.copy2(smali_path, dst)
+        print(f"[diagnostic] saved full class smali: {dst}")
+
+
 def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
     baksmali_cls = "com.android.tools.smali.baksmali.Main"
     smali_cls = "com.android.tools.smali.smali.Main"
@@ -1026,6 +1056,7 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
         dex_to_targets.setdefault(dex_name, []).append((cls, class_patchers[cls]))
     print(f"[scan] {os.path.basename(jar_in)} class mapping: {cls_to_dex} (extra -> {next_dex})")
 
+    patch_errors = []
     with tempfile.TemporaryDirectory(prefix="pif_patch_", ignore_cleanup_errors=True) as work:
         replaced_map = {}
         with zipfile.ZipFile(jar_in, "r") as z:
@@ -1037,11 +1068,19 @@ def patch_jar_set(smali_cp, api, jar_in, class_patchers, extra_dex, jar_out):
             run_tool(smali_cp, baksmali_cls, ["d", "-l", "-a", api, "-o", smali_dir, os.path.join(work, dex_name)])
             for cls_desc, patch_fn in items:
                 rel_smali = cls_desc[1:-1].replace("/", os.sep) + ".smali"
-                patch_fn(os.path.join(smali_dir, rel_smali))
+                smali_path = os.path.join(smali_dir, rel_smali)
+                try:
+                    patch_fn(smali_path)
+                except Exception as exc:
+                    _save_patch_diagnostic(smali_path, cls_desc, exc)
+                    patch_errors.append(f"{cls_desc}: {exc}")
+                    print(f"[error] continuing diagnostics after patch failure in {cls_desc}")
             out_dex = os.path.join(work, "patched_" + dex_name)
             run_tool(smali_cp, smali_cls, ["a", "-a", api, "-o", out_dex, smali_dir])
             replaced_map[dex_name] = out_dex
 
+        if patch_errors:
+            raise RuntimeError("Patch mismatches detected: " + "; ".join(patch_errors))
         rebuild_jar(jar_in, jar_out, replaced_map, {next_dex: extra_dex})
 
 
@@ -1057,41 +1096,54 @@ def main():
     parser.add_argument("--api", default="36")
     args = parser.parse_args()
 
+    patch_errors = []
+
     print("[1/2] Patching framework.jar...")
-    patch_jar_set(
-        args.smali_cp,
-        args.api,
-        args.framework_in,
-        {
-            "Landroid/app/Instrumentation;": patch_instrumentation,
-            "Landroid/app/ApplicationPackageManager;": patch_application_package_manager,
-            "Landroid/security/KeyStore2;": patch_keystore2,
-            "Landroid/security/KeyStoreSecurityLevel;": patch_keystore_security_level,
-            "Landroid/security/keystore2/AndroidKeyStoreSpi;": patch_android_keystore_spi,
-        },
-        args.framework_extra_dex,
-        args.framework_out,
-    )
+    try:
+        patch_jar_set(
+            args.smali_cp,
+            args.api,
+            args.framework_in,
+            {
+                "Landroid/app/Instrumentation;": patch_instrumentation,
+                "Landroid/app/ApplicationPackageManager;": patch_application_package_manager,
+                "Landroid/security/KeyStore2;": patch_keystore2,
+                "Landroid/security/KeyStoreSecurityLevel;": patch_keystore_security_level,
+                "Landroid/security/keystore2/AndroidKeyStoreSpi;": patch_android_keystore_spi,
+            },
+            args.framework_extra_dex,
+            args.framework_out,
+        )
+    except Exception as exc:
+        patch_errors.append(f"framework.jar: {exc}")
+        print(f"[error] framework.jar diagnostics completed with failures: {exc}")
 
     print("[2/2] Patching services.jar...")
-    patch_jar_set(
-        args.smali_cp,
-        args.api,
-        args.services_in,
-        {
-            "Lcom/android/server/am/ActivityManagerService;": patch_activity_manager_service,
-            "Lcom/android/server/am/BroadcastProcessQueue;": patch_broadcast_process_queue_hma,
-            "Lcom/android/server/am/BroadcastController;": patch_broadcast_controller_hma,
-            "Lcom/android/server/accessibility/AccessibilityManagerService;": patch_accessibility_manager_hma,
-            "Lcom/android/server/pm/ComputerEngine;": patch_computer_engine_hma,
-            "Lcom/android/server/pm/permission/PermissionManagerService;": patch_permission_manager_service_hma,
-            "Lcom/android/server/pm/BroadcastHelper;": patch_broadcast_helper_hma,
-            "Lcom/android/server/usage/UsageStatsService$BinderService;": patch_usage_stats_hma,
-            "Lcom/android/server/wm/ActivityStarter;": patch_activity_starter_hma,
-        },
-        args.services_extra_dex,
-        args.services_out,
-    )
+    try:
+        patch_jar_set(
+            args.smali_cp,
+            args.api,
+            args.services_in,
+            {
+                "Lcom/android/server/am/ActivityManagerService;": patch_activity_manager_service,
+                "Lcom/android/server/am/BroadcastProcessQueue;": patch_broadcast_process_queue_hma,
+                "Lcom/android/server/am/BroadcastController;": patch_broadcast_controller_hma,
+                "Lcom/android/server/accessibility/AccessibilityManagerService;": patch_accessibility_manager_hma,
+                "Lcom/android/server/pm/ComputerEngine;": patch_computer_engine_hma,
+                "Lcom/android/server/pm/permission/PermissionManagerService;": patch_permission_manager_service_hma,
+                "Lcom/android/server/pm/BroadcastHelper;": patch_broadcast_helper_hma,
+                "Lcom/android/server/usage/UsageStatsService$BinderService;": patch_usage_stats_hma,
+                "Lcom/android/server/wm/ActivityStarter;": patch_activity_starter_hma,
+            },
+            args.services_extra_dex,
+            args.services_out,
+        )
+    except Exception as exc:
+        patch_errors.append(f"services.jar: {exc}")
+        print(f"[error] services.jar diagnostics completed with failures: {exc}")
+
+    if patch_errors:
+        raise RuntimeError("One or more JAR patch sets failed: " + "; ".join(patch_errors))
 
 
 if __name__ == "__main__":
